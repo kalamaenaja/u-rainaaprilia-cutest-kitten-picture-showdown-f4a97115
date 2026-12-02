@@ -1,68 +1,131 @@
 #!/usr/bin/env python3
-"""Cutest Kitten Picture Showdown — make.fun entry.
+"""Ship the kitten picture that lives in this repo to the grading path.
 
-Writes the AI-generated kitten picture shipped in this repository
-(kitten.png) to /output/entry.png, the path the grader reads.
+Design notes
+------------
+The grader reads one file, /output/entry.png, and the sandbox it runs
+in has no network, so the picture has to travel inside the repo and
+this script is only a courier, not a creator. Everything is therefore
+arranged around a single in-memory blob: read the bundled picture once,
+interrogate those bytes, and only then spill them to the destination.
+Nothing is fetched, nothing is rendered, nothing is re-encoded, so the
+file that lands in /output is bit-for-bit the file that was reviewed.
 
-The picture is bundled in the repo on purpose: the grading sandbox has
-no network access, so the program must not fetch anything. It only
-copies the bundled file and validates it against the bounty gate:
-a whole PNG or JPEG, at most 1 MiB (1,048,576 bytes) and at most
-1024 x 1024 pixels.
+The gate the bounty states — a whole PNG, no more than 1 MiB, no side
+longer than 1024 px — is enforced before anything is written, because
+a bad picture that already landed in /output would look like a valid
+entry to a casual glance. The PNG header is walked chunk by chunk
+instead of trusting fixed offsets, so a malformed file fails loudly
+here rather than confusing the grader downstream.
 
-Set OUT_DIR to change the destination (handy for a local test run);
-the default is /output.
+The destination can be moved with OUT_DIR (or --out-dir) for local
+testing; the default stays /output, where the grader looks.
 """
 
-import os
-import shutil
-import struct
-import sys
+import argparse, os, sys
 
-SOURCE = "kitten.png"
-MAX_BYTES = 1_048_576
-MAX_DIM = 1024
+BUNDLED_PICTURE = "kitten.png"
+BYTE_CEILING = 1_048_576
+SIDE_CEILING = 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def png_dimensions(path):
-    """Return (width, height) of a PNG by reading its IHDR chunk."""
-    with open(path, "rb") as f:
-        header = f.read(33)
-    if header[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ValueError("not a PNG file")
-    # IHDR: length (4) + type "IHDR" (4) + width (4) + height (4)
-    if header[12:16] != b"IHDR":
-        raise ValueError("not a PNG file (no IHDR)")
-    width, height = struct.unpack(">II", header[16:24])
-    return width, height
+class GateError(Exception):
+    """The bundled picture breaks one of the bounty's rules."""
 
 
-def main():
-    here = os.path.dirname(os.path.abspath(__file__))
-    src = os.path.join(here, SOURCE)
-    out_dir = os.environ.get("OUT_DIR", "/output")
-    out_path = os.path.join(out_dir, "entry.png")
+class PngInspector:
+    """Reads width and height out of raw PNG bytes, chunk by chunk."""
 
-    size = os.path.getsize(src)
-    if size > MAX_BYTES:
-        print(f"error: {SOURCE} is {size} bytes, over the 1 MiB gate",
-              file=sys.stderr)
+    def __init__(self, blob):
+        self.blob = blob
+
+    def dimensions(self):
+        if self.blob[: len(PNG_MAGIC)] != PNG_MAGIC:
+            raise GateError("bundled file is not a PNG")
+        offset = len(PNG_MAGIC)
+        while offset + 8 <= len(self.blob):
+            length = int.from_bytes(self.blob[offset : offset + 4], "big")
+            kind = self.blob[offset + 4 : offset + 8]
+            if kind == b"IHDR":
+                if offset + 8 + 8 > len(self.blob):
+                    raise GateError("PNG header is truncated")
+                width = int.from_bytes(self.blob[offset + 8 : offset + 12], "big")
+                height = int.from_bytes(self.blob[offset + 12 : offset + 16], "big")
+                return width, height
+            if kind == b"IEND":
+                break
+            offset += 8 + length + 4
+        raise GateError("PNG has no IHDR chunk")
+
+
+class EntryPublisher:
+    """Carries the bundled picture through the gate to the output path."""
+
+    def __init__(self, picture_name=BUNDLED_PICTURE):
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.source_path = os.path.join(here, picture_name)
+        self.picture_name = picture_name
+
+    def load(self):
+        with open(self.source_path, "rb") as handle:
+            return handle.read()
+
+    def check(self, blob):
+        if len(blob) > BYTE_CEILING:
+            raise GateError(
+                f"{self.picture_name} is {len(blob)} bytes, above the 1 MiB ceiling"
+            )
+        width, height = PngInspector(blob).dimensions()
+        if width > SIDE_CEILING or height > SIDE_CEILING:
+            raise GateError(
+                f"{self.picture_name} is {width}x{height}, above the "
+                f"{SIDE_CEILING}x{SIDE_CEILING} ceiling"
+            )
+        return width, height
+
+    def publish(self, blob, out_dir):
+        os.makedirs(out_dir, exist_ok=True)
+        target = os.path.join(out_dir, "entry.png")
+        with open(target, "wb") as handle:
+            handle.write(blob)
+        return target
+
+    def run(self, out_dir):
+        blob = self.load()
+        width, height = self.check(blob)
+        target = self.publish(blob, out_dir)
+        # Read it back and compare, so a short write cannot slip through.
+        with open(target, "rb") as handle:
+            landed = handle.read()
+        if landed != blob:
+            raise GateError("written file differs from the bundled picture")
+        width2, height2 = PngInspector(landed).dimensions()
+        print(f"entry.png ready: {width2}x{height2}, {len(landed)} bytes -> {target}")
+        return os.EX_OK
+
+
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(description="Publish the bundled kitten picture.")
+    parser.add_argument(
+        "--out-dir",
+        default=os.environ.get("OUT_DIR", "/output"),
+        help="directory that receives entry.png (default: /output)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = _parse_args(argv)
+    try:
+        return EntryPublisher().run(args.out_dir)
+    except GateError as problem:
+        print(f"error: {problem}", file=sys.stderr)
         return 1
-    width, height = png_dimensions(src)
-    if width > MAX_DIM or height > MAX_DIM:
-        print(f"error: {SOURCE} is {width}x{height}, over the "
-              f"{MAX_DIM}x{MAX_DIM} gate", file=sys.stderr)
+    except OSError as problem:
+        print(f"error: {problem}", file=sys.stderr)
         return 1
-
-    os.makedirs(out_dir, exist_ok=True)
-    shutil.copyfile(src, out_path)
-
-    # Verify what we just wrote.
-    written = os.path.getsize(out_path)
-    w2, h2 = png_dimensions(out_path)
-    print(f"Wrote {out_path} ({w2}x{h2}, {written} bytes)")
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
